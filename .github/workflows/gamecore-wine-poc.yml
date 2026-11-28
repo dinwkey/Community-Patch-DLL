@@ -1,0 +1,129 @@
+name: GameCore Wine PoC
+
+on:
+  push:
+    branches: [poc/wine-gamecore-20261128]
+    paths:
+      - '.github/workflows/gamecore-wine-poc.yml'
+      - 'tools/wine-gamecore-poc/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gamecore-wine-poc-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  GAMECORE_SOURCE_SHA: e6b4c3fd07f01716abe0e2392b7218cf32a6c869
+
+jobs:
+  release-build:
+    name: Build exact custom GameCore (VC9 x86 Release)
+    runs-on: windows-2022
+    timeout-minutes: 120
+    steps:
+      - name: Check out pinned GameCore source
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ env.GAMECORE_SOURCE_SHA }}
+          fetch-depth: 0
+          filter: tree:0
+          persist-credentials: false
+
+      # Same pinned toolset as the successful master build.
+      - name: Set up VC9 SP1 (v90)
+        id: vc9
+        uses: JohnsterID/vc9-toolset@48b240fe51f34b94ee1b48273967f67ad975030a
+
+      - name: Build MSVC Release
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $source = (git rev-parse HEAD).Trim()
+          if ($source -ne $env:GAMECORE_SOURCE_SHA) { throw "Unexpected source SHA $source" }
+          if (Test-Path BuildOutput/Release) { Remove-Item BuildOutput/Release -Recurse -Force }
+          & "${{ steps.vc9.outputs.msbuild }}" VoxPopuli_vs2013.sln /p:Configuration=Release /p:Platform=Win32 /v:normal "/flp:logfile=msvc_release_msbuild.log;verbosity=normal"
+          if ($LASTEXITCODE -ne 0) { throw "MSBuild exited $LASTEXITCODE" }
+          $dll = Get-Item BuildOutput/Release/CvGameCore_Expansion2.dll
+          New-Item -ItemType Directory -Force -Path wine-artifact | Out-Null
+          Copy-Item $dll.FullName wine-artifact/
+          $source | Set-Content wine-artifact/source-sha.txt -Encoding ascii
+          $hash = (Get-FileHash $dll.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  CvGameCore_Expansion2.dll" | Set-Content wine-artifact/sha256.txt -Encoding ascii
+          Write-Host "Source SHA: $source"
+          Write-Host "DLL SHA256: $hash"
+
+      - name: Upload exact custom DLL
+        uses: actions/upload-artifact@v4
+        with:
+          name: wine-poc-custom-gamecore
+          path: wine-artifact/
+          if-no-files-found: error
+
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: wine-poc-msvc-build-log
+          path: msvc_release_msbuild.log
+          if-no-files-found: warn
+
+  preflight:
+    name: Wine x86 preflight (checked-in older DLL, diagnostic only)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Check out loader and existing release DLL
+        uses: actions/checkout@v7
+        with:
+          sparse-checkout: |
+            /tools/wine-gamecore-poc/
+            /(1) Community Patch/CvGameCore_Expansion2.dll
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - name: Install Wine and x86 test toolchain
+        run: bash tools/wine-gamecore-poc/install-ubuntu.sh
+      - name: Run Wine control and older DLL diagnostic
+        run: bash tools/wine-gamecore-poc/smoke.sh "(1) Community Patch/CvGameCore_Expansion2.dll" wine-results preflight
+      - name: Upload preflight evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: wine-poc-preflight-results
+          path: wine-results/
+          if-no-files-found: warn
+
+  wine-custom:
+    name: Wine x86 exact custom DLL (strict)
+    needs: release-build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Check out smoke loader
+        uses: actions/checkout@v7
+        with:
+          sparse-checkout: tools/wine-gamecore-poc
+          persist-credentials: false
+      - name: Download fresh DLL from this run
+        uses: actions/download-artifact@v4
+        with:
+          name: wine-poc-custom-gamecore
+          path: custom-gamecore
+      - name: Verify source and DLL identity
+        run: |
+          test "$(tr -d '\r\n' < custom-gamecore/source-sha.txt)" = "$GAMECORE_SOURCE_SHA"
+          cd custom-gamecore
+          tr -d '\r' < sha256.txt | sha256sum --check -
+      - name: Install Wine and x86 test toolchain
+        run: bash tools/wine-gamecore-poc/install-ubuntu.sh
+      - name: Run strict Wine GameCore load probe
+        run: bash tools/wine-gamecore-poc/smoke.sh custom-gamecore/CvGameCore_Expansion2.dll wine-results strict
+      - name: Upload exact DLL evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: wine-poc-custom-results
+          path: wine-results/
+          if-no-files-found: warn
